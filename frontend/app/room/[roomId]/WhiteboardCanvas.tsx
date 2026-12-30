@@ -204,23 +204,40 @@ export default function WhiteboardCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    canvas.width = canvas.offsetWidth;
-    canvas.height = canvas.offsetHeight;
+    const setupCanvasSize = () => {
+      const width = canvas.offsetWidth;
+      const height = canvas.offsetHeight;
+      if (width === 0 || height === 0) return;
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+      canvas.width = width;
+      canvas.height = height;
 
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.lineWidth = 2.5;
-    ctx.strokeStyle = "#f4f4f5"; // Crisp light stroke for dark mode
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
 
-    ctxRef.current = ctx;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = "#f4f4f5"; // Crisp light stroke for dark mode
+      ctxRef.current = ctx;
+
+      redrawCanvas();
+    };
+
+    setupCanvasSize();
 
     pendingEvents.current.forEach((event) => applyRemoteEvent(event));
     pendingEvents.current = [];
 
-    redrawCanvas();
+    const parent = canvas.parentElement;
+    if (!parent || typeof ResizeObserver === "undefined") return;
+
+    const observer = new ResizeObserver(() => {
+      setupCanvasSize();
+    });
+    observer.observe(parent);
+
+    return () => observer.disconnect();
   }, [applyRemoteEvent, redrawCanvas]);
 
   useEffect(() => {
