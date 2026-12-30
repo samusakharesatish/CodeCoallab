@@ -37,8 +37,9 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
     throw err;
   }
 
-  // If unauthorized / forbidden, try silent refresh
-  if (response.status === 401 || response.status === 403) {
+  // If unauthorized, try silent refresh (skip for auth endpoints and 403 authorization errors)
+  const isAuthEndpoint = input.includes("/auth/");
+  if (response.status === 401 && !isAuthEndpoint) {
     const refreshToken = typeof window !== "undefined" ? localStorage.getItem("refreshToken") : null;
 
     if (!refreshToken) {

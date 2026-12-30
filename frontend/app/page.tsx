@@ -44,6 +44,7 @@ export default function LandingPage() {
 
   const handleLogout = () => {
     localStorage.removeItem("token");
+    localStorage.removeItem("refreshToken");
     localStorage.removeItem("lastRoom");
     setIsLoggedIn(false);
   };
