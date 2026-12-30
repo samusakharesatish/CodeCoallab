@@ -1,12 +1,18 @@
 package com.codecollab.controller;
 
 import com.codecollab.auth.UserRepository;
+import com.codecollab.model.ChatMessage;
+import com.codecollab.model.JoinRequest;
+import com.codecollab.model.Message;
 import com.codecollab.model.Room;
 import com.codecollab.model.RoomMeta;
 import com.codecollab.model.RoomUser;
+import com.codecollab.repository.JoinRequestRepository;
+import com.codecollab.repository.MessageRepository;
 import com.codecollab.repository.RoomRepository;
 import com.codecollab.service.RedisService;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -17,6 +23,7 @@ import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.context.event.EventListener;
 import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 
+import java.security.Principal;
 import java.time.Instant;
 import java.util.*;
 
@@ -26,15 +33,21 @@ public class RoomController {
 
     private final RoomRepository roomRepo;
     private final UserRepository userRepo;
+    private final JoinRequestRepository joinRequestRepo;
+    private final MessageRepository messageRepo;
     private final SimpMessagingTemplate messagingTemplate;
     private final RedisService redisService;
 
     public RoomController(RoomRepository roomRepo,
                           UserRepository userRepo,
+                          JoinRequestRepository joinRequestRepo,
+                          MessageRepository messageRepo,
                           SimpMessagingTemplate messagingTemplate,
                           RedisService redisService) {
         this.roomRepo = roomRepo;
         this.userRepo = userRepo;
+        this.joinRequestRepo = joinRequestRepo;
+        this.messageRepo = messageRepo;
         this.messagingTemplate = messagingTemplate;
         this.redisService = redisService;
     }
@@ -60,10 +73,14 @@ public class RoomController {
         String roomId;
 
         if (req != null && req.getRoomId() != null && !req.getRoomId().isEmpty()) {
-            roomId = req.getRoomId();
+            roomId = req.getRoomId().trim();
+
+            if (!roomId.matches("^[a-zA-Z0-9_-]+$")) {
+                return ResponseEntity.badRequest().body(Map.of("error", "Invalid Room ID format"));
+            }
 
             if (roomRepo.findByRoomId(roomId).isPresent()) {
-                return ResponseEntity.badRequest().body("Room already exists");
+                return ResponseEntity.badRequest().body(Map.of("error", "Room already exists"));
             }
         } else {
             roomId = generateMeetStyleId();
@@ -119,50 +136,76 @@ public class RoomController {
     }
 
     // =========================
-    // ✅ GET ROOM DATA
+    // ✅ GET ROOM DATA (HOST OR APPROVED ONLY)
     // =========================
     @GetMapping("/{roomId}")
-    public ResponseEntity<?> getRoom(@PathVariable String roomId) {
+    public ResponseEntity<?> getRoom(@PathVariable String roomId, Authentication auth) {
 
         Optional<Room> roomOpt = roomRepo.findByRoomId(roomId);
 
-        if (roomOpt.isPresent()) {
-            Room room = roomOpt.get();
-
-            // Auto-heal missing hostUsername from user collection if needed
-            if ((room.getHostUsername() == null || room.getHostUsername().isBlank()) && room.getHostId() != null) {
-                userRepo.findByEmail(room.getHostId()).ifPresent(u -> {
-                    room.setHostUsername(u.getUsername());
-                    roomRepo.save(room);
-                });
-            }
-
-            // Ensure room:{roomId}:meta is backfilled in Redis if missing
-            RoomMeta meta = redisService.getRoomMeta(roomId);
-            if (meta == null) {
-                meta = new RoomMeta(
-                        roomId,
-                        room.getHostId() != null ? room.getHostId() : "",
-                        room.getHostUsername() != null ? room.getHostUsername() : (room.getHostId() != null ? room.getHostId() : ""),
-                        room.getLanguage() != null ? room.getLanguage() : "javascript",
-                        room.getCreatedAt() != null ? room.getCreatedAt().toString() : Instant.now().toString(),
-                        room.getUpdatedAt() != null ? room.getUpdatedAt().toString() : Instant.now().toString()
-                );
-                redisService.saveRoomMeta(meta);
-            } else if (meta.getLanguage() != null && !meta.getLanguage().isEmpty()) {
-                room.setLanguage(meta.getLanguage());
-            }
-
-            // Check Redis for newer code draft
-            String cachedCode = redisService.getCachedRoomCode(roomId);
-            if (cachedCode != null && !cachedCode.isEmpty()) {
-                room.setCode(cachedCode);
-            }
-
-            return ResponseEntity.ok(room);
-        } else {
-            return ResponseEntity.ok("EMPTY");
+        if (roomOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "Room not found"));
         }
+
+        Room room = roomOpt.get();
+        String callerEmail = (auth != null && auth.isAuthenticated() && !"anonymousUser".equals(auth.getName()))
+                ? auth.getName()
+                : null;
+
+        boolean isHost = callerEmail != null && callerEmail.equals(room.getHostId());
+        JoinRequest jr = callerEmail != null ? joinRequestRepo.findByRoomIdAndUserId(roomId, callerEmail) : null;
+        boolean isApproved = jr != null && "APPROVED".equals(jr.getStatus());
+
+        if (!isHost && !isApproved) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("error", "Host approval required to access room"));
+        }
+
+        // Auto-heal missing hostUsername from user collection if needed
+        if ((room.getHostUsername() == null || room.getHostUsername().isBlank()) && room.getHostId() != null) {
+            userRepo.findByEmail(room.getHostId()).ifPresent(u -> {
+                room.setHostUsername(u.getUsername());
+                roomRepo.save(room);
+            });
+        }
+
+        // Ensure room:{roomId}:meta is backfilled in Redis if missing
+        RoomMeta meta = redisService.getRoomMeta(roomId);
+        if (meta == null) {
+            meta = new RoomMeta(
+                    roomId,
+                    room.getHostId() != null ? room.getHostId() : "",
+                    room.getHostUsername() != null ? room.getHostUsername() : (room.getHostId() != null ? room.getHostId() : ""),
+                    room.getLanguage() != null ? room.getLanguage() : "javascript",
+                    room.getCreatedAt() != null ? room.getCreatedAt().toString() : Instant.now().toString(),
+                    room.getUpdatedAt() != null ? room.getUpdatedAt().toString() : Instant.now().toString()
+            );
+            redisService.saveRoomMeta(meta);
+        } else if (meta.getLanguage() != null && !meta.getLanguage().isEmpty()) {
+            room.setLanguage(meta.getLanguage());
+        }
+
+        // Check Redis for newer code draft (allow empty string "")
+        String cachedCode = redisService.getCachedRoomCode(roomId);
+        if (cachedCode != null) {
+            room.setCode(cachedCode);
+        }
+
+        // Load persisted chat history from messages collection
+        List<Message> savedMessages = messageRepo.findByRoomIdOrderByTimestampAsc(roomId);
+        List<ChatMessage> chatMessages = new ArrayList<>();
+        for (Message m : savedMessages) {
+            ChatMessage cm = new ChatMessage();
+            cm.setRoomId(m.getRoomId());
+            cm.setUserId(m.getUserId());
+            cm.setUsername(m.getUsername());
+            cm.setMessage(m.getMessage());
+            cm.setTimestamp(m.getTimestamp());
+            chatMessages.add(cm);
+        }
+        room.setMessages(chatMessages);
+
+        return ResponseEntity.ok(room);
     }
 
     // =========================
@@ -174,17 +217,22 @@ public class RoomController {
 
         String roomId = payload.get("roomId");
         String wsSessionId = headerAccessor.getSessionId();
-        String userId = payload.get("userId");
-        String username = payload.get("username");
+        Principal principal = headerAccessor.getUser();
 
-        if (roomId == null || wsSessionId == null) return;
+        if (roomId == null || wsSessionId == null || principal == null) return;
+
+        // Bind identity strictly to authenticated Principal
+        String userId = principal.getName();
+        String username = userRepo.findByEmail(userId)
+                .map(u -> u.getUsername() != null ? u.getUsername() : userId)
+                .orElse(userId);
 
         // Check if user is host & backfill Redis meta if needed
         boolean isHost = false;
         Optional<Room> roomOpt = roomRepo.findByRoomId(roomId);
         if (roomOpt.isPresent()) {
             Room room = roomOpt.get();
-            if (userId != null && userId.equals(room.getHostId())) {
+            if (userId.equals(room.getHostId())) {
                 isHost = true;
             }
             if (redisService.getRoomMeta(roomId) == null) {
