@@ -8,7 +8,7 @@ import { Loader2 } from "lucide-react";
 import ChatPanel from "./ChatPanel";
 import EditorPanel from "./EditorPanel";
 import WhiteboardCanvas from "./WhiteboardCanvas";
-import { connectSocket, sendView } from "../../lib/socket";
+import { connectSocket, disconnectSocket, sendView } from "../../lib/socket";
 import { apiFetch } from "../../lib/api";
 
 /* ================= TYPES ================= */
@@ -71,9 +71,16 @@ export default function RoomPage() {
   const [isApproved, setIsApproved] = useState(false);
   const [isHost, setIsHost] = useState(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [roomNotFound, setRoomNotFound] = useState(false);
+  const [isRejected, setIsRejected] = useState(false);
   const [requests, setRequests] = useState<JoinRequest[]>([]);
 
   const isRemote = useRef(false);
+  const isChatOpenRef = useRef(isChatOpen);
+
+  useEffect(() => {
+    isChatOpenRef.current = isChatOpen;
+  }, [isChatOpen]);
 
   /* ================= SESSION ================= */
   useEffect(() => {
@@ -125,36 +132,58 @@ export default function RoomPage() {
 
     const checkHost = async () => {
       try {
+        const existsRes = await apiFetch(`/room/exists/${roomIdStr}`);
+        if (existsRes.ok) {
+          const exists = await existsRes.json();
+          if (exists === false) {
+            setRoomNotFound(true);
+            setIsCheckingAuth(false);
+            return;
+          }
+        }
+
         const res = await apiFetch(`/room/${roomIdStr}`);
-        if (!res.ok) {
+        if (res.status === 404) {
+          setRoomNotFound(true);
           setIsCheckingAuth(false);
           return;
         }
-        const data = await res.json();
 
-        if (String(data.hostId) === String(userId)) {
-          setIsHost(true);
-          setIsApproved(true);
-        } else {
-          // If guest, check if already approved
-          try {
-            const statusRes = await apiFetch(`/join/status/${roomIdStr}/${userId}`);
-            if (statusRes.ok) {
-              const statusData = await statusRes.json();
-              if (statusData?.status === "APPROVED") {
-                setIsApproved(true);
-              }
-            }
-          } catch {}
-
-          await apiFetch(`/join/request`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ roomId: roomIdStr, userId, username }),
-          });
+        if (res.ok) {
+          const data = await res.json();
+          if (String(data.hostId) === String(userId)) {
+            setIsHost(true);
+            setIsApproved(true);
+          } else {
+            setIsApproved(true);
+          }
+          setIsCheckingAuth(false);
+          return;
         }
+
+        // 403 -> guest is not yet approved; check existing join status
+        const statusRes = await apiFetch(`/join/status/${roomIdStr}/${userId}`);
+        if (statusRes.ok) {
+          const statusData = await statusRes.json();
+          if (statusData?.status === "APPROVED") {
+            setIsApproved(true);
+            setIsCheckingAuth(false);
+            return;
+          }
+          if (statusData?.status === "REJECTED") {
+            setIsRejected(true);
+            setIsCheckingAuth(false);
+            return;
+          }
+        }
+
+        await apiFetch(`/join/request`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ roomId: roomIdStr, userId, username }),
+        });
       } catch (err) {
         console.warn("Check host network error:", err);
       } finally {
@@ -167,7 +196,7 @@ export default function RoomPage() {
 
   /* ================= WAIT FOR APPROVAL ================= */
   useEffect(() => {
-    if (!userId || isHost || isApproved) return;
+    if (!userId || isHost || isApproved || roomNotFound || isRejected) return;
 
     const interval = setInterval(async () => {
       try {
@@ -180,6 +209,7 @@ export default function RoomPage() {
           toast.success("Host approved your join request!");
           clearInterval(interval);
         } else if (data.status === "REJECTED") {
+          setIsRejected(true);
           toast.error("Host rejected your join request.");
           clearInterval(interval);
         }
@@ -189,7 +219,7 @@ export default function RoomPage() {
     }, 3000);
 
     return () => clearInterval(interval);
-  }, [roomIdStr, userId, isHost, isApproved]);
+  }, [roomIdStr, userId, isHost, isApproved, roomNotFound, isRejected]);
 
   /* ================= HOST REQUEST LIST ================= */
   const fetchRequests = async () => {
@@ -280,7 +310,7 @@ export default function RoomPage() {
       onChat: (data: ChatMessage) => {
         setMessages((prev) => [...prev, data]);
 
-        if (!isChatOpen && data.userId !== userId) {
+        if (!isChatOpenRef.current && data.userId !== userId) {
           setUnreadCount((prev) => prev + 1);
         }
       },
@@ -306,25 +336,24 @@ export default function RoomPage() {
         setView(data.view);
       },
     });
+
+    return () => {
+      disconnectSocket();
+    };
   }, [roomIdStr, sessionId, userId, username, isApproved]);
 
   /* ================= FETCH ROOM ================= */
   useEffect(() => {
-    if (!roomIdStr) return;
+    if (!roomIdStr || !isApproved) return;
 
     const fetchRoom = async () => {
       try {
         const res = await apiFetch(`/room/${roomIdStr}`);
         if (!res.ok) return;
 
-        let data: any;
-        try {
-          data = await res.json();
-        } catch {
-          data = "EMPTY";
-        }
+        const data = await res.json();
 
-        if (data !== "EMPTY") {
+        if (data && data !== "EMPTY") {
           setCode(data.code || "");
           if (data.language) {
             setLanguage(data.language);
@@ -337,7 +366,7 @@ export default function RoomPage() {
     };
 
     fetchRoom();
-  }, [roomIdStr]);
+  }, [roomIdStr, isApproved]);
 
   // 1. Loading State while authenticating and checking host/authorization
   if (isCheckingAuth || !roomIdStr || !userId) {
@@ -360,6 +389,54 @@ export default function RoomPage() {
             <p className="text-xs text-zinc-400">
               Connecting to room <span className="font-mono text-indigo-300 font-medium">{roomIdStr}</span>...
             </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (roomNotFound) {
+    return (
+      <div className="min-h-screen bg-[#09090b] text-zinc-100 flex flex-col items-center justify-center p-6 relative overflow-hidden">
+        <div className="relative z-10 max-w-sm w-full p-8 rounded-2xl bg-zinc-900/60 border border-white/[0.08] backdrop-blur-2xl text-center shadow-2xl space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 mx-auto flex items-center justify-center text-xl">
+            ?
+          </div>
+          <h2 className="text-lg font-semibold text-white">Room Not Found</h2>
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            Room <span className="font-mono text-indigo-300 font-medium">{roomIdStr}</span> does not exist or has expired.
+          </p>
+          <div className="pt-2">
+            <button
+              onClick={() => (window.location.href = "/home")}
+              className="px-4 py-2 rounded-xl text-xs font-medium bg-white text-zinc-950 hover:bg-zinc-200 transition"
+            >
+              Return to Hub
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (isRejected) {
+    return (
+      <div className="min-h-screen bg-[#09090b] text-zinc-100 flex flex-col items-center justify-center p-6 relative overflow-hidden">
+        <div className="relative z-10 max-w-sm w-full p-8 rounded-2xl bg-zinc-900/60 border border-white/[0.08] backdrop-blur-2xl text-center shadow-2xl space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-400 mx-auto flex items-center justify-center text-xl">
+            ✕
+          </div>
+          <h2 className="text-lg font-semibold text-white">Access Declined</h2>
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            The host declined your request to join room <span className="font-mono text-indigo-300 font-medium">{roomIdStr}</span>.
+          </p>
+          <div className="pt-2">
+            <button
+              onClick={() => (window.location.href = "/home")}
+              className="px-4 py-2 rounded-xl text-xs font-medium bg-white text-zinc-950 hover:bg-zinc-200 transition"
+            >
+              Return to Hub
+            </button>
           </div>
         </div>
       </div>
@@ -559,9 +636,9 @@ export default function RoomPage() {
 
       {/* MAIN WORKSPACE CONTENT */}
       <div className="flex-1 flex overflow-hidden relative">
-        {/* VIEW AREA */}
+        {/* VIEW AREA (keep both mounted so whiteboard state persists across tab switches) */}
         <div className="flex-1 flex flex-col overflow-hidden relative">
-          {view === "editor" ? (
+          <div className={view === "editor" ? "flex-1 flex flex-col overflow-hidden" : "hidden"}>
             <EditorPanel
               roomId={roomIdStr}
               userId={userId}
@@ -573,9 +650,10 @@ export default function RoomPage() {
               language={language}
               setLanguage={setLanguage}
             />
-          ) : (
+          </div>
+          <div className={view === "whiteboard" ? "flex-1 flex flex-col overflow-hidden" : "hidden"}>
             <WhiteboardCanvas roomId={roomIdStr} userId={userId} />
-          )}
+          </div>
         </div>
 
         {/* CHAT DRAWER (DESKTOP) */}
