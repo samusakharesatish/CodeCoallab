@@ -7,6 +7,8 @@ import org.springframework.stereotype.Controller;
 import com.codecollab.model.TypingMessage;
 import com.codecollab.service.RedisService;
 
+import java.security.Principal;
+
 @Controller
 public class TypingController {
 
@@ -19,8 +21,12 @@ public class TypingController {
     }
 
     @MessageMapping("/typing")
-    public void handleTyping(TypingMessage message) {
+    public void handleTyping(TypingMessage message, Principal principal) {
         if (message == null || message.getRoomId() == null) return;
+
+        if (principal != null && principal.getName() != null) {
+            message.setUserId(principal.getName());
+        }
 
         // 💾 Track active typing in Redis (room:{roomId}:typing)
         redisService.setUserTyping(message.getRoomId(), message.getUserId(), message.isTyping());

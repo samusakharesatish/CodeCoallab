@@ -9,7 +9,18 @@ let messageQueue = [];
 
 export const getClient = () => stompClient;
 
+export const disconnectSocket = () => {
+  if (stompClient) {
+    stompClient.deactivate();
+    stompClient = null;
+  }
+  isConnected = false;
+  messageQueue = [];
+};
+
 export const connectSocket = (roomId, handlers) => {
+  disconnectSocket();
+
   const socket = new SockJS(`${process.env.NEXT_PUBLIC_API_URL}/ws`);
   const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
 
@@ -91,6 +102,14 @@ export const connectSocket = (roomId, handlers) => {
     onStompError: (frame) => {
       console.error("STOMP error:", frame.headers["message"]);
       console.error("Details:", frame.body);
+    },
+
+    onDisconnect: () => {
+      isConnected = false;
+    },
+
+    onWebSocketClose: () => {
+      isConnected = false;
     },
   });
 

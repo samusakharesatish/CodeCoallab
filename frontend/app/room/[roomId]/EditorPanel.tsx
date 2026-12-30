@@ -34,11 +34,17 @@ export default function EditorPanel({
   useEffect(() => {
     if (isRemote.current && editorRef.current) {
       const editor = editorRef.current;
+      const model = editor.getModel();
       const currentModelValue = editor.getValue();
 
-      if (code !== currentModelValue) {
+      if (model && code !== currentModelValue) {
         const savedPosition = editor.getPosition();
-        editor.setValue(code);
+        editor.executeEdits("remote-sync", [
+          {
+            range: model.getFullModelRange(),
+            text: code,
+          },
+        ]);
         if (savedPosition) {
           editor.setPosition(savedPosition);
         }

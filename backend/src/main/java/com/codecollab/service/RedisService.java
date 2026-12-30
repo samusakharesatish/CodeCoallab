@@ -353,7 +353,7 @@ public class RedisService {
             if (key == null) return false;
             String redisKey = "ratelimit:" + key;
             Long count = redisTemplate.opsForValue().increment(redisKey);
-            if (count != null && count == 1) {
+            if (count != null && (count == 1 || Long.valueOf(-1L).equals(redisTemplate.getExpire(redisKey)))) {
                 redisTemplate.expire(redisKey, Objects.requireNonNull(Duration.ofSeconds(windowSeconds)));
             }
             return count != null && count > maxAllowed;

@@ -1,6 +1,7 @@
 package com.codecollab.controller;
 
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestTemplate;
@@ -30,10 +31,15 @@ public class CodeExecutionController {
 
     private final SimpMessagingTemplate messagingTemplate;
     private final RedisService redisService;
+    private final RestTemplate restTemplate;
 
     public CodeExecutionController(SimpMessagingTemplate messagingTemplate, RedisService redisService) {
         this.messagingTemplate = messagingTemplate;
         this.redisService = redisService;
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(5000);
+        factory.setReadTimeout(15000);
+        this.restTemplate = new RestTemplate(factory);
     }
 
     // ✅ REST API RUN (WITH REDIS RATE LIMITING)
@@ -70,22 +76,25 @@ public class CodeExecutionController {
             return ResponseEntity.badRequest().body(Map.of("error", "Code exceeds maximum allowed size (100KB)"));
         }
 
-        RestTemplate restTemplate = new RestTemplate();
+        try {
+            Map<String, Object> body = new HashMap<>();
+            body.put("language_id", request.get("language_id"));
+            body.put("source_code", sourceCode);
 
-        Map<String, Object> body = new HashMap<>();
-        body.put("language_id", request.get("language_id"));
-        body.put("source_code", sourceCode);
+            RequestEntity<Map<String, Object>> requestEntity =
+                    RequestEntity
+                            .post(apiUrl)
+                            .contentType(Objects.requireNonNull(MediaType.APPLICATION_JSON))
+                            .body(body);
 
-        RequestEntity<Map<String, Object>> requestEntity =
-                RequestEntity
-                        .post(apiUrl)
-                        .contentType(Objects.requireNonNull(MediaType.APPLICATION_JSON))
-                        .body(body);
+            ResponseEntity<String> response =
+                    restTemplate.exchange(requestEntity, String.class);
 
-        ResponseEntity<String> response =
-                restTemplate.exchange(requestEntity, String.class);
-
-        return ResponseEntity.ok(response.getBody());
+            return ResponseEntity.ok(response.getBody());
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                    .body(Map.of("error", "Code execution service error: " + e.getMessage()));
+        }
     }
 
     // 🔥 WebSocket RUN (REAL-TIME WITH REDIS RATE LIMITING)
@@ -114,8 +123,6 @@ public class CodeExecutionController {
                 );
                 return;
             }
-
-            RestTemplate restTemplate = new RestTemplate();
 
             Map<String, Object> body = new HashMap<>();
             body.put("language_id", getLanguageId(message.getLanguage()));
